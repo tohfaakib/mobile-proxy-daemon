@@ -1,0 +1,6 @@
+# Exclude secrets and local hardware configs
+.env
+config.json
+
+# Exclude the compiled binary
+proxy-rotator
