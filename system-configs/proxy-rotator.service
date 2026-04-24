@@ -1,0 +1,16 @@
+[Unit]
+Description=Smart Proxy Rotator Daemon
+After=network.target
+
+[Service]
+Type=simple
+User=root
+# Wait 30s for the USB bus to enumerate all modems before starting.
+ExecStartPre=/bin/sleep 30
+WorkingDirectory=/home/tohfaakib/proxy-rotator
+ExecStart=/home/tohfaakib/proxy-rotator/proxy-rotator
+Restart=on-failure
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

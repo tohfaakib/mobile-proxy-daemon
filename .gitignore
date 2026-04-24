@@ -4,3 +4,4 @@ config.json
 
 # Exclude the compiled binary
 proxy-rotator
+/.idea
