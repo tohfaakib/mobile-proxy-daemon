@@ -20,10 +20,10 @@ func (m *Modem) recoverNetwork() error {
 		done
 		IFACE=$(ip -4 -o addr show | grep %q | awk '{print $2}' | head -n 1)
 		if [ -n "$IFACE" ]; then
-			dhclient -v "$IFACE" 2>/dev/null
+			dhclient -1 -v "$IFACE" 2>/dev/null
 		else
 			for iface in $(ip -o link show | awk -F': ' '{print $2}' | grep -E "^eth[1-9]"); do
-				dhclient -v "$iface" 2>/dev/null
+				dhclient -1 -v "$iface" 2>/dev/null
 			done
 		fi
 	`, subnet)

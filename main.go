@@ -72,7 +72,7 @@ func wakeAllInterfaces() {
 	script := `
 		for iface in $(ip -o link show | awk -F': ' '{print $2}' | grep -E "^eth[1-9]"); do
 			ip link set dev "$iface" up 2>/dev/null
-			dhclient -v "$iface" 2>/dev/null
+			dhclient -1 -v "$iface" 2>/dev/null
 		done
 	`
 	exec.Command("bash", "-c", script).Run()

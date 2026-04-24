@@ -123,7 +123,7 @@ func (m *Modem) waitForBoot() error {
 		for iface in $(ip -o link show | awk -F': ' '{print $2}' | grep -E "^eth[1-9]"); do
 			ip link set dev "$iface" up 2>/dev/null
 			if ! ip addr show dev "$iface" | grep -q 'inet '; then
-				dhclient -v "$iface" 2>/dev/null
+				dhclient -1 -v "$iface" 2>/dev/null
 			fi
 		done
 	`
@@ -135,8 +135,7 @@ func (m *Modem) waitForBoot() error {
 		if err == nil {
 			resp.Body.Close()
 			if resp.StatusCode == http.StatusOK {
-				log.Printf("[%s] Modem web server UP. Waiting 5s for LTE lock...", m.ID)
-				time.Sleep(5 * time.Second)
+				log.Printf("[%s] Modem web server UP.", m.ID)
 				return nil
 			}
 		}
