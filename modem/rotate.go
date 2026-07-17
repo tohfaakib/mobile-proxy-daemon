@@ -145,7 +145,7 @@ func (m *Modem) waitForBoot() error {
 	return fmt.Errorf("modem did not come back within 60s")
 }
 
-// waitForLTE polls the Huawei monitoring API until the modem reports LTE connected (status 902).
+// waitForLTE polls the Huawei monitoring API until the modem reports LTE connected (status 901).
 func (m *Modem) waitForLTE() error {
 	log.Printf("[%s] Waiting for LTE connection...", m.ID)
 	deadline := time.Now().Add(60 * time.Second)
