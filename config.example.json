@@ -1,0 +1,31 @@
+{
+  "rotation_interval_minutes": 30,
+  "idle_timeout_minutes": 5,
+  "haproxy_bind_addr": "127.0.0.1:41234",
+  "proxy_users": [
+    {
+      "username": "proxyuser",
+      "password": "change-me-to-a-strong-password"
+    }
+  ],
+  "modems": [
+    {
+      "id": "modem1",
+      "gateway_ip": "192.168.11.1",
+      "table_name": "modem1",
+      "local_port": 8081
+    },
+    {
+      "id": "modem2",
+      "gateway_ip": "192.168.12.1",
+      "table_name": "modem2",
+      "local_port": 8082
+    },
+    {
+      "id": "modem3",
+      "gateway_ip": "192.168.13.1",
+      "table_name": "modem3",
+      "local_port": 8083
+    }
+  ]
+}

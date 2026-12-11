@@ -1,17 +1,54 @@
 package api
 
 import (
+	"context"
+	"crypto/subtle"
 	"net/http"
-	"os"
+	"strings"
+	"sync"
 
 	"proxy-rotator/config"
+	"proxy-rotator/haproxy"
 	"proxy-rotator/modem"
 )
 
+// AuthConfig controls bearer token authentication for mutating API endpoints.
+type AuthConfig struct {
+	SecretKey            string
+	AllowUnauthenticated bool
+}
+
 // NewServer wires all HTTP routes and returns the handler.
-func NewServer(pool *modem.Pool, cfg *config.Config, configPath string) http.Handler {
-	h := &handler{pool: pool, cfg: cfg, configPath: configPath}
+// If wg is non-nil, background rotate/recover goroutines are tracked in it for graceful shutdown.
+func NewServer(
+	ctx context.Context,
+	pool *modem.Pool,
+	cfg *config.Config,
+	configPath string,
+	haproxyCtrl haproxy.Controller,
+	authCfg AuthConfig,
+	wg *sync.WaitGroup,
+) http.Handler {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	if haproxyCtrl == nil {
+		haproxyCtrl = haproxy.NewClient(cfg.EffectiveHAProxyBindAddr())
+	}
+
+	h := &handler{
+		ctx:        ctx,
+		pool:       pool,
+		cfg:        cfg,
+		configPath: configPath,
+		haproxy:    haproxyCtrl,
+		auth:       authCfg,
+		wg:         wg,
+	}
 	mux := http.NewServeMux()
+
+	// Health check (unauthenticated)
+	mux.HandleFunc("GET /healthz", h.healthz)
 
 	// REST API
 	mux.HandleFunc("GET /api/modems", h.listModems)
@@ -32,10 +69,25 @@ func NewServer(pool *modem.Pool, cfg *config.Config, configPath string) http.Han
 	return mux
 }
 
-func authOK(r *http.Request) bool {
-	key := os.Getenv("API_SECRET_KEY")
-	if key == "" {
-		return true
+func (h *handler) requireAuth(w http.ResponseWriter, r *http.Request) bool {
+	if h.auth.SecretKey == "" {
+		if h.auth.AllowUnauthenticated {
+			return true
+		}
+		http.Error(w, "API_SECRET_KEY is not configured; set API_SECRET_KEY or ALLOW_UNAUTHENTICATED_API=true", http.StatusServiceUnavailable)
+		return false
 	}
-	return r.Header.Get("Authorization") == "Bearer "+key
+
+	header := r.Header.Get("Authorization")
+	const prefix = "Bearer "
+	if !strings.HasPrefix(header, prefix) {
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return false
+	}
+	token := header[len(prefix):]
+	if subtle.ConstantTimeCompare([]byte(token), []byte(h.auth.SecretKey)) != 1 {
+		http.Error(w, "Unauthorized", http.StatusUnauthorized)
+		return false
+	}
+	return true
 }

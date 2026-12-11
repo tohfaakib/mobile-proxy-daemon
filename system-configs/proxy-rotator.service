@@ -1,16 +1,18 @@
 [Unit]
-Description=Smart Proxy Rotator Daemon
-After=network.target
+Description=Smart Mobile Proxy Daemon
+After=network-online.target haproxy.service 3proxy.service
+Wants=network-online.target
 
 [Service]
 Type=simple
 User=root
 # Wait 30s for the USB bus to enumerate all modems before starting.
 ExecStartPre=/bin/sleep 30
-WorkingDirectory=/home/tohfaakib/proxy-rotator
-ExecStart=/home/tohfaakib/proxy-rotator/proxy-rotator
+WorkingDirectory=/opt/mobile-proxy-daemon
+ExecStart=/opt/mobile-proxy-daemon/proxy-rotator -config /opt/mobile-proxy-daemon/config.json -env /opt/mobile-proxy-daemon/.env
 Restart=on-failure
 RestartSec=5
+TimeoutStopSec=15
 
 [Install]
 WantedBy=multi-user.target
