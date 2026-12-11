@@ -31,4 +31,7 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 - **Critical**: Failed modem rotations no longer clear HAProxy maintenance mode; failed modems stay out of the active pool until `Recover()` succeeds.
 - Eliminated duplicate `SetMaintenance(false)` call on successful rotation.
 - Fixed potential data race on `cfg.Modems` during concurrent `POST`/`DELETE /api/modems` requests.
-- Fixed `go.mod` marking `github.com/joho/godotenv` as indirect.
+- Fixed `go.mod` marking `github.com/joho/godotenv` as indirect and updated toolchain target to supported Go 1.26/1.27.
+- Fixed scheduler stalling if HAProxy reloads/restarts and resets `stot` session counters to 0.
+- Tracked API-triggered and scheduler-triggered background rotation/recovery goroutines in graceful shutdown `WaitGroup`.
+- Added MIT `LICENSE`.

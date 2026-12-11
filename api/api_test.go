@@ -72,7 +72,9 @@ func newTestServer(t *testing.T, auth AuthConfig) (http.Handler, *modem.Pool, *s
 		},
 	}
 	cfgPath := filepath.Join(t.TempDir(), "config.json")
-	srv := NewServer(context.Background(), pool, cfg, cfgPath, hp, auth)
+	var wg sync.WaitGroup
+	srv := NewServer(context.Background(), pool, cfg, cfgPath, hp, auth, &wg)
+	t.Cleanup(func() { wg.Wait() })
 	return srv, pool, hp
 }
 
@@ -182,4 +184,31 @@ func TestBearerAuthAndModemCRUD(t *testing.T) {
 	if pool.Count() != 1 || len(hp.added) != 1 || len(hp.removed) != 1 {
 		t.Fatalf("unexpected pool/haproxy state after delete")
 	}
+}
+
+func TestConcurrentModemAPIAccess(t *testing.T) {
+	srv, _, _ := newTestServer(t, AuthConfig{SecretKey: "secret"})
+	var wg sync.WaitGroup
+
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func(idx int) {
+			defer wg.Done()
+			req := httptest.NewRequest(http.MethodGet, "/api/modems", nil)
+			rec := httptest.NewRecorder()
+			srv.ServeHTTP(rec, req)
+			if rec.Code != http.StatusOK {
+				t.Errorf("concurrent GET /api/modems returned %d", rec.Code)
+			}
+
+			req2 := httptest.NewRequest(http.MethodPost, "/api/rotation/enable", nil)
+			req2.Header.Set("Authorization", "Bearer secret")
+			rec2 := httptest.NewRecorder()
+			srv.ServeHTTP(rec2, req2)
+			if rec2.Code != http.StatusOK {
+				t.Errorf("concurrent POST /api/rotation/enable returned %d", rec2.Code)
+			}
+		}(i)
+	}
+	wg.Wait()
 }

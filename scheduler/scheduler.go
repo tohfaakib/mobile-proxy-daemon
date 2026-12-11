@@ -28,6 +28,7 @@ type Scheduler struct {
 	rotateFn     func(ctx context.Context, m *modem.Modem, pool *modem.Pool)
 
 	mu           sync.Mutex
+	wg           sync.WaitGroup
 	lastStatsTot map[string]int64
 	lastActivity map[string]time.Time // last time a request was seen on this modem
 	pendingQueue []string             // FIFO of modem IDs waiting to rotate
@@ -39,21 +40,24 @@ func New(pool *modem.Pool, stats StatsProvider, idleTimeout time.Duration) *Sche
 	if stats == nil {
 		stats = haproxy.NewClient(haproxy.DefaultBindAddr)
 	}
-	return &Scheduler{
+	s := &Scheduler{
 		pool:         pool,
 		stats:        stats,
 		idleTimeout:  idleTimeout,
 		pollInterval: DefaultPollInterval,
 		nowFn:        time.Now,
-		rotateFn: func(ctx context.Context, m *modem.Modem, p *modem.Pool) {
-			go func() {
-				_ = m.Rotate(ctx, p)
-			}()
-		},
 		lastStatsTot: make(map[string]int64),
 		lastActivity: make(map[string]time.Time),
 		inQueue:      make(map[string]bool),
 	}
+	s.rotateFn = func(ctx context.Context, m *modem.Modem, p *modem.Pool) {
+		s.wg.Add(1)
+		go func() {
+			defer s.wg.Done()
+			_ = m.Rotate(ctx, p)
+		}()
+	}
+	return s
 }
 
 // SeedBaseline records current HAProxy session counters so pre-existing traffic
@@ -85,6 +89,7 @@ func (s *Scheduler) Run(ctx context.Context) {
 	for {
 		select {
 		case <-ctx.Done():
+			s.wg.Wait()
 			slog.Info("scheduler stopped")
 			return
 		case <-ticker.C:
@@ -123,6 +128,11 @@ func (s *Scheduler) Tick(ctx context.Context) {
 		stat, ok := stats[m.ID]
 		if !ok {
 			continue
+		}
+		// Detect HAProxy counter reset (e.g. after HAProxy reload/restart).
+		if stat.TotalSessions < s.lastStatsTot[m.ID] {
+			slog.Info("detected HAProxy session counter reset; rebasing", "modem", m.ID, "prev", s.lastStatsTot[m.ID], "curr", stat.TotalSessions)
+			s.lastStatsTot[m.ID] = 0
 		}
 		if stat.TotalSessions > s.lastStatsTot[m.ID] {
 			s.lastStatsTot[m.ID] = stat.TotalSessions

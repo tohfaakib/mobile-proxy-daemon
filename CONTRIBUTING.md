@@ -4,7 +4,7 @@ Thank you for your interest in contributing! This project aims to stay lightweig
 
 ## Development Setup
 
-- Go 1.22+
+- Go 1.26+ (CI tests on Go 1.26 and Go 1.27)
 - No physical Raspberry Pi or Huawei modems are required to run the automated unit test suite — external collaborators (Huawei HiLink HTTP API, HAProxy Unix socket, Linux `ip`/`dhclient` commands, 3proxy) are abstracted behind interfaces and covered by mocks.
 
 ```bash

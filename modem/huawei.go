@@ -33,11 +33,13 @@ func NewHuaweiClient() *HTTPHuaweiClient {
 	}
 }
 
+var defaultHuaweiHTTPClient = &http.Client{Timeout: 10 * time.Second}
+
 func (h *HTTPHuaweiClient) httpClient() *http.Client {
 	if h != nil && h.Client != nil {
 		return h.Client
 	}
-	return &http.Client{Timeout: 10 * time.Second}
+	return defaultHuaweiHTTPClient
 }
 
 type sesTokInfo struct {

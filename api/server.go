@@ -5,6 +5,7 @@ import (
 	"crypto/subtle"
 	"net/http"
 	"strings"
+	"sync"
 
 	"proxy-rotator/config"
 	"proxy-rotator/haproxy"
@@ -18,6 +19,7 @@ type AuthConfig struct {
 }
 
 // NewServer wires all HTTP routes and returns the handler.
+// If wg is non-nil, background rotate/recover goroutines are tracked in it for graceful shutdown.
 func NewServer(
 	ctx context.Context,
 	pool *modem.Pool,
@@ -25,6 +27,7 @@ func NewServer(
 	configPath string,
 	haproxyCtrl haproxy.Controller,
 	authCfg AuthConfig,
+	wg *sync.WaitGroup,
 ) http.Handler {
 	if ctx == nil {
 		ctx = context.Background()
@@ -40,6 +43,7 @@ func NewServer(
 		configPath: configPath,
 		haproxy:    haproxyCtrl,
 		auth:       authCfg,
+		wg:         wg,
 	}
 	mux := http.NewServeMux()
 

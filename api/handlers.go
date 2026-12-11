@@ -22,6 +22,19 @@ type handler struct {
 	configPath string
 	haproxy    haproxy.Controller
 	auth       AuthConfig
+	wg         *sync.WaitGroup
+}
+
+func (h *handler) spawn(fn func()) {
+	if h.wg != nil {
+		h.wg.Add(1)
+		go func() {
+			defer h.wg.Done()
+			fn()
+		}()
+		return
+	}
+	go fn()
 }
 
 // --- Health check ---
@@ -56,9 +69,9 @@ func (h *handler) rotateModem(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	go func() {
+	h.spawn(func() {
 		_ = m.Rotate(h.ctx, h.pool)
-	}()
+	})
 	w.WriteHeader(http.StatusAccepted)
 	_, _ = w.Write([]byte("rotation triggered"))
 }
@@ -71,11 +84,11 @@ func (h *handler) recoverModem(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	go func() {
+	h.spawn(func() {
 		if err := m.Recover(h.ctx, h.pool); err != nil {
 			slog.Error("modem recover failed", "modem", m.ID, "error", err)
 		}
-	}()
+	})
 	w.WriteHeader(http.StatusAccepted)
 	_, _ = w.Write([]byte("recovery triggered"))
 }
@@ -171,11 +184,11 @@ func (h *handler) addModem(w http.ResponseWriter, r *http.Request) {
 	h.saveConfig()
 
 	// Trigger recovery so routing tables and 3proxy are set up for this modem.
-	go func() {
+	h.spawn(func() {
 		if err := m.Recover(h.ctx, h.pool); err != nil {
 			slog.Error("initial modem recovery failed", "modem", m.ID, "error", err)
 		}
-	}()
+	})
 
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(http.StatusCreated)
@@ -218,9 +231,9 @@ func (h *handler) legacyRotate(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	go func() {
+	h.spawn(func() {
 		_ = m.Rotate(h.ctx, h.pool)
-	}()
+	})
 	w.WriteHeader(http.StatusAccepted)
 	_, _ = w.Write([]byte("rotation triggered for " + m.ID))
 }
@@ -233,11 +246,11 @@ func (h *handler) legacyRecover(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	go func() {
+	h.spawn(func() {
 		if err := m.Recover(h.ctx, h.pool); err != nil {
 			slog.Error("modem recover failed", "modem", m.ID, "error", err)
 		}
-	}()
+	})
 	w.WriteHeader(http.StatusAccepted)
 	_, _ = w.Write([]byte("recovery triggered for " + m.ID))
 }

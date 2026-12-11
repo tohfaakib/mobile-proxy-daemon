@@ -136,7 +136,7 @@ func main() {
 		sched.Run(ctx)
 	}()
 
-	httpHandler := api.NewServer(ctx, pool, cfg, *configPath, haproxyClient, authCfg)
+	httpHandler := api.NewServer(ctx, pool, cfg, *configPath, haproxyClient, authCfg, &wg)
 	httpSrv := &http.Server{
 		Addr:              listenAddr,
 		Handler:           httpHandler,

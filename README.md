@@ -110,7 +110,7 @@ sudo systemctl restart NetworkManager
 ### 4. Build (or Cross-Compile) the Daemon
 
 ```bash
-# Build for Raspberry Pi 4 (ARM64) from any machine with Go 1.22+
+# Build for Raspberry Pi 4 (ARM64) from any machine with Go 1.26+
 CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o proxy-rotator .
 ```
 
@@ -214,3 +214,9 @@ go vet ./...
 
 - **[MobileProxy](https://github.com/tohfaakib/MobileProxy)** (Python) — Companion CLI utility for assigning unique LAN DHCP subnets (`192.168.<x>.1`) to Huawei HiLink USB modems before connecting them to `mobile-proxy-daemon`.
 - **[Technical Article](https://tohfaakib.com/self-healing-mobile-proxy-farm-with-raspberry-pi-go/)** — Deep dive into the hardware setup, CGNAT, policy-based routing, and architecture behind this project.
+
+---
+
+## License
+
+Licensed under the [MIT License](LICENSE).

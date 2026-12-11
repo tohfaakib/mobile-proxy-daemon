@@ -356,3 +356,71 @@ func TestRotateSingleModemSkipsMaintenance(t *testing.T) {
 		t.Fatalf("expected no maintenance calls when only 1 modem exists, got %v", hp.maintCalls)
 	}
 }
+
+func TestLinuxNetworkManagerRecoverInterfaceNoShell(t *testing.T) {
+	var commands []string
+	nm := &LinuxNetworkManager{
+		CmdTimeout: time.Second,
+		PollDelay:  time.Millisecond,
+		Run: func(ctx context.Context, name string, args ...string) ([]byte, error) {
+			cmd := name + " " + strings.Join(args, " ")
+			commands = append(commands, cmd)
+			switch {
+			case name == "ip" && len(args) >= 3 && args[0] == "-o" && args[1] == "link":
+				return []byte("2: eth0: <UP>\n3: eth1: <UP>\n"), nil
+			case name == "ip" && len(args) >= 3 && args[0] == "-4" && args[2] == "addr":
+				return []byte("3: eth1    inet 192.168.69.100/24 brd 192.168.69.255 scope global eth1\n"), nil
+			case name == "ip" && len(args) >= 2 && args[0] == "rule" && args[1] == "show":
+				return []byte("0:\tfrom all lookup local\n"), nil
+			default:
+				return nil, nil
+			}
+		},
+	}
+
+	ip, err := nm.RecoverInterface(context.Background(), "192.168.69.1", "modem1")
+	if err != nil {
+		t.Fatalf("RecoverInterface failed: %v", err)
+	}
+	if ip != "192.168.69.100" {
+		t.Fatalf("expected 192.168.69.100, got %q", ip)
+	}
+
+	joined := strings.Join(commands, "\n")
+	if strings.Contains(joined, "bash") {
+		t.Fatalf("expected zero bash invocations, got:\n%s", joined)
+	}
+	if !strings.Contains(joined, "ip route replace default via 192.168.69.1 dev eth1 table modem1") {
+		t.Fatalf("expected ip route replace command, got:\n%s", joined)
+	}
+	if !strings.Contains(joined, "ip rule add from 192.168.69.100 table modem1") {
+		t.Fatalf("expected ip rule add command, got:\n%s", joined)
+	}
+}
+
+func TestRotateHonorsContextCancellation(t *testing.T) {
+	hp := newMockHAProxy()
+	hw := &mockHuawei{webUp: false, lteUp: false}
+	pool := NewPoolWithDeps(Dependencies{
+		HAProxy: hp,
+		Huawei:  hw,
+		Network: &mockNetwork{localIP: "192.168.11.100"},
+		Proxy3:  &mockProxy3{},
+		Timings: Timings{
+			PowerDownWait: 5 * time.Second,
+			BootTimeout:   5 * time.Second,
+			LTETimeout:    5 * time.Second,
+			PollInterval:  10 * time.Millisecond,
+		},
+	})
+	m1 := New("modem1", "192.168.11.1", "modem1", 8081)
+	pool.Add(m1)
+
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Millisecond)
+	defer cancel()
+
+	err := m1.Rotate(ctx, pool)
+	if !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatalf("expected context.DeadlineExceeded, got %v", err)
+	}
+}

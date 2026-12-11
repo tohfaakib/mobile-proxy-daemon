@@ -120,3 +120,26 @@ func TestSchedulerRunStopsOnCancel(t *testing.T) {
 		t.Fatal("scheduler did not stop on context cancellation")
 	}
 }
+
+func TestSchedulerHandlesHAProxyCounterReset(t *testing.T) {
+	pool := modem.NewPool()
+	pool.Add(modem.New("modem1", "192.168.11.1", "modem1", 8081))
+
+	stats := &fakeStats{stats: map[string]haproxy.ServerStats{
+		"modem1": {TotalSessions: 500},
+	}}
+	var rotated []string
+	s := New(pool, stats, 5*time.Minute)
+	s.rotateFn = func(ctx context.Context, m *modem.Modem, p *modem.Pool) {
+		rotated = append(rotated, m.ID)
+	}
+
+	s.SeedBaseline()
+
+	// Simulate HAProxy reload/restart resetting TotalSessions back to 1
+	stats.set("modem1", 1)
+	s.Tick(context.Background())
+	if len(rotated) != 1 || rotated[0] != "modem1" {
+		t.Fatalf("expected rotation after HAProxy counter reset, got %v", rotated)
+	}
+}
