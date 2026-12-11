@@ -23,6 +23,7 @@ type Modem struct {
 	localIP       string
 	autoRotate    bool
 	lastRotatedAt time.Time
+	lastError     string
 
 	mu sync.Mutex
 }
@@ -37,6 +38,7 @@ type Snapshot struct {
 	LocalIP       string    `json:"local_ip"`
 	AutoRotate    bool      `json:"auto_rotate"`
 	LastRotatedAt time.Time `json:"last_rotated_at"`
+	LastError     string    `json:"last_error,omitempty"`
 }
 
 func New(id, gatewayIP, tableName string, localPort int) *Modem {
@@ -62,6 +64,7 @@ func (m *Modem) Snap() Snapshot {
 		LocalIP:       m.localIP,
 		AutoRotate:    m.autoRotate,
 		LastRotatedAt: m.lastRotatedAt,
+		LastError:     m.lastError,
 	}
 }
 
@@ -99,4 +102,16 @@ func (m *Modem) GetLocalIP() string {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	return m.localIP
+}
+
+func (m *Modem) GetLastError() string {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.lastError
+}
+
+func (m *Modem) SetLocalIP(ip string) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	m.localIP = ip
 }

@@ -1,7 +1,8 @@
 package scheduler
 
 import (
-	"log"
+	"context"
+	"log/slog"
 	"sync"
 	"time"
 
@@ -9,13 +10,23 @@ import (
 	"proxy-rotator/modem"
 )
 
-const pollInterval = 3 * time.Second
+const DefaultPollInterval = 3 * time.Second
+
+// StatsProvider retrieves per-backend session statistics from HAProxy.
+type StatsProvider interface {
+	GetStats() (map[string]haproxy.ServerStats, error)
+}
 
 // Scheduler rotates modems fairly (FIFO) when they serve requests, and stops
 // rotating entirely when no modem has seen traffic for idleTimeout.
 type Scheduler struct {
 	pool         *modem.Pool
+	stats        StatsProvider
 	idleTimeout  time.Duration
+	pollInterval time.Duration
+	nowFn        func() time.Time
+	rotateFn     func(ctx context.Context, m *modem.Modem, pool *modem.Pool)
+
 	mu           sync.Mutex
 	lastStatsTot map[string]int64
 	lastActivity map[string]time.Time // last time a request was seen on this modem
@@ -23,36 +34,68 @@ type Scheduler struct {
 	inQueue      map[string]bool      // dedup guard
 }
 
-func New(pool *modem.Pool, idleTimeout time.Duration) *Scheduler {
+// New creates a Scheduler with production defaults.
+func New(pool *modem.Pool, stats StatsProvider, idleTimeout time.Duration) *Scheduler {
+	if stats == nil {
+		stats = haproxy.NewClient(haproxy.DefaultBindAddr)
+	}
 	return &Scheduler{
 		pool:         pool,
+		stats:        stats,
 		idleTimeout:  idleTimeout,
+		pollInterval: DefaultPollInterval,
+		nowFn:        time.Now,
+		rotateFn: func(ctx context.Context, m *modem.Modem, p *modem.Pool) {
+			go func() {
+				_ = m.Rotate(ctx, p)
+			}()
+		},
 		lastStatsTot: make(map[string]int64),
 		lastActivity: make(map[string]time.Time),
 		inQueue:      make(map[string]bool),
 	}
 }
 
-// Run starts the scheduler loop. Blocks forever — call in a goroutine.
-func (s *Scheduler) Run() {
-	// Seed baseline so existing session counts don't trigger immediate rotations.
-	if stats, err := haproxy.GetStats(); err == nil {
-		s.mu.Lock()
-		for id, stat := range stats {
-			s.lastStatsTot[id] = stat.TotalSessions
-		}
-		s.mu.Unlock()
+// SeedBaseline records current HAProxy session counters so pre-existing traffic
+// does not trigger immediate rotations on startup.
+func (s *Scheduler) SeedBaseline() {
+	stats, err := s.stats.GetStats()
+	if err != nil {
+		slog.Warn("scheduler baseline stats unavailable", "error", err)
+		return
 	}
+	s.mu.Lock()
+	for id, stat := range stats {
+		s.lastStatsTot[id] = stat.TotalSessions
+	}
+	s.mu.Unlock()
+}
 
-	ticker := time.NewTicker(pollInterval)
+// Run starts the scheduler loop and exits cleanly when ctx is cancelled.
+func (s *Scheduler) Run(ctx context.Context) {
+	s.SeedBaseline()
+
+	interval := s.pollInterval
+	if interval <= 0 {
+		interval = DefaultPollInterval
+	}
+	ticker := time.NewTicker(interval)
 	defer ticker.Stop()
-	for range ticker.C {
-		s.tick()
+
+	for {
+		select {
+		case <-ctx.Done():
+			slog.Info("scheduler stopped")
+			return
+		case <-ticker.C:
+			s.Tick(ctx)
+		}
 	}
 }
 
-func (s *Scheduler) tick() {
-	stats, err := haproxy.GetStats()
+// Tick performs a single poll-and-schedule cycle. Exported for deterministic testing.
+func (s *Scheduler) Tick(ctx context.Context) {
+	stats, err := s.stats.GetStats()
 	if err != nil {
 		return
 	}
@@ -60,19 +103,20 @@ func (s *Scheduler) tick() {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 
-	now := time.Now()
+	now := s.nowFn()
+	allModems := s.pool.All()
 
-	// Enqueue any online modem that saw new requests since the last poll.
-	for _, m := range s.pool.All() {
+	// If any rotation is in flight, don't touch the queue yet.
+	// lastStatsTot is intentionally NOT updated so the pending-request
+	// signal survives until the slot opens.
+	for _, m := range allModems {
 		if m.GetStatus() == modem.StatusRotating {
-			// A rotation is in flight — don't touch the queue yet.
-			// lastStatsTot is intentionally NOT updated so the pending-request
-			// signal survives until the slot opens.
 			return
 		}
 	}
 
-	for _, m := range s.pool.All() {
+	// Enqueue any online modem that saw new requests since the last poll.
+	for _, m := range allModems {
 		if m.GetStatus() != modem.StatusOnline || !m.GetAutoRotate() {
 			continue
 		}
@@ -95,7 +139,7 @@ func (s *Scheduler) tick() {
 		id := s.pendingQueue[0]
 		activity, seen := s.lastActivity[id]
 		if seen && now.Sub(activity) > s.idleTimeout {
-			log.Printf("[scheduler] Dropping %s from queue — idle > %v", id, s.idleTimeout)
+			slog.Info("dropping idle modem from rotation queue", "modem", id, "idle_timeout", s.idleTimeout)
 			s.pendingQueue = s.pendingQueue[1:]
 			delete(s.inQueue, id)
 			continue
@@ -117,6 +161,13 @@ func (s *Scheduler) tick() {
 		return
 	}
 
-	log.Printf("[scheduler] Rotating %s for fresh IP (queue len after: %d)", id, len(s.pendingQueue))
-	go m.Rotate(s.pool)
+	slog.Info("rotating modem for fresh IP", "modem", id, "queue_remaining", len(s.pendingQueue))
+	s.rotateFn(ctx, m, s.pool)
+}
+
+// QueueLen returns the current number of modems waiting in the FIFO queue.
+func (s *Scheduler) QueueLen() int {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return len(s.pendingQueue)
 }
