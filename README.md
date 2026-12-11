@@ -1,882 +1,216 @@
-# Smart Mobile Proxy Farm
+# Smart Mobile Proxy Daemon (`mobile-proxy-daemon`)
 
-A production-grade, self-healing mobile proxy farm running on a **Raspberry Pi 4** with **Huawei 4G LTE USB modems**. Written in Go. Provides a rotating pool of real mobile IPs for large-scale web scraping — each request can exit through a different carrier IP.
+A lightweight, self-healing Go orchestrator for running a multi-modem 4G LTE proxy pool on Linux (such as a **Raspberry Pi 4**) using **Huawei HiLink USB modems**, **HAProxy**, **3proxy**, and Linux policy-based routing.
 
----
-
-## Table of Contents
-
-1. [What This Is](#what-this-is)
-2. [Hardware Setup](#hardware-setup)
-3. [System Architecture](#system-architecture)
-4. [How a Request Flows](#how-a-request-flows)
-5. [How Rotation Works](#how-rotation-works)
-6. [Scheduler Logic](#scheduler-logic)
-7. [Project File Structure](#project-file-structure)
-8. [Configuration](#configuration)
-9. [Environment Variables](#environment-variables)
-10. [API Reference](#api-reference)
-11. [System Files on the Pi](#system-files-on-the-pi)
-12. [Deploying to the Pi](#deploying-to-the-pi)
-13. [First-Time Pi Setup](#first-time-pi-setup)
-14. [Adding a New Modem](#adding-a-new-modem)
-15. [Removing a Modem](#removing-a-modem)
-16. [Troubleshooting](#troubleshooting)
-17. [Planned Features](#planned-features)
-18. [Key Design Decisions](#key-design-decisions)
+> **Companion Technical Article:** [Self-Healing Mobile Proxy Farm with Raspberry Pi & Go](https://tohfaakib.com/self-healing-mobile-proxy-farm-with-raspberry-pi-go/)
 
 ---
 
-## What This Is
+## Why This Exists
 
-- A **Raspberry Pi 4** hosts several Huawei 4G USB modems. Each modem has a SIM card (Banglalink) and provides an independent LTE connection with a different public IP.
-- Clients connect to a **single proxy endpoint** (HAProxy on port `41234`). HAProxy round-robins across 3proxy instances — one per modem.
-- When a modem finishes serving a request, the Go daemon detects the traffic and **reboots the modem** via Huawei's internal XML API to trigger an IP change. The new IP is live in ~43 seconds.
-- The result: every request (or every N requests) gets a fresh, real mobile IP from a different carrier session — ideal for scraping, ad verification, and SERP checking.
+Running multiple USB LTE modems on a single Linux host introduces several practical networking problems:
 
----
+1. **Routing ambiguity & IP leaks** — Without per-modem Linux policy-based routing (PBR), outbound traffic defaults to the host's primary interface instead of the intended LTE modem.
+2. **Disruptive IP rotation** — Rebooting a modem to request a fresh carrier IP takes ~40–45 seconds; naive setups drop active requests or route traffic to rebooting modems.
+3. **USB re-enumeration & DHCP drift** — After a modem reboots, its interface must be brought back up, assigned a DHCP lease, and mapped back into routing tables and 3proxy without disrupting other modems.
+4. **Idle churn** — Rotating modems on a blind timer wastes power and stresses USB hardware when no traffic is flowing.
 
-## Hardware Setup
-
-| Component | Details |
-|-----------|---------|
-| Raspberry Pi 4 | 4 GB RAM, running Raspberry Pi OS (64-bit) |
-| Modems | Huawei E3372h (HiLink mode, appear as USB ethernet `eth1`/`eth2`/`eth3`) |
-| SIM Cards | Banglalink 4G (Bangladesh) |
-| Power | Each modem draws ~0.9A — do not exceed Pi's 1.2A USB budget |
-
-The modems appear to the Pi as USB ethernet adapters, **not** as USB serial devices. They expose a web UI at their gateway IP (e.g. `192.168.69.1`) and an XML API the daemon uses.
+`mobile-proxy-daemon` coordinates HAProxy, 3proxy, Linux routing tables, and Huawei's HiLink XML API into a single lightweight binary suitable for resource-constrained ARM64/ARMv7/x86_64 Linux devices.
 
 ---
 
-## System Architecture
+## Legitimate Use Cases & Responsible Use
 
-```
- Internet / Scraper Client
-          │
-          ▼
-  HAProxy :41234 (TCP, round-robin)
-  /etc/haproxy/haproxy.cfg
-          │
-    ┌─────┼─────┐
-    ▼     ▼     ▼
-  3proxy :8081  :8082  :8083
-  /etc/3proxy/3proxy.cfg
-    │     │     │
-    ▼     ▼     ▼
-  modem1 modem2 modem3
-  eth1   eth2   eth3
-  (192.168.69.x) (192.168.79.x) (192.168.59.x)
-    │     │     │
-    ▼     ▼     ▼
-  LTE → Banglalink carrier → Public IPs
+### Legitimate Use Cases
+- **Authorized web data collection & monitoring** — Price monitoring, availability checks, and QA against targets where you have authorization.
+- **Mobile network & carrier testing** — Verifying how web applications, CDNs, and APIs behave over real cellular CGNAT connections.
+- **Connectivity & reliability research** — Studying multi-homed LTE failover, policy-based routing, and self-healing edge infrastructure.
+- **Self-hosted networking infrastructure** — Operating your own private mobile egress nodes rather than relying on opaque third-party proxy networks.
 
-          ▲
-          │ manages everything
-  Go Daemon :5000
-  (proxy-rotator binary)
-  polls HAProxy stats socket
-  calls Huawei XML API
-  writes 3proxy.cfg
-  writes haproxy.cfg
-  manages Linux routing tables
+### Responsible Use
+You are solely responsible for how you deploy and use this software. Only operate this daemon on hardware, SIM cards, and networks you own or are explicitly authorized to manage. Always comply with applicable laws, privacy regulations, your mobile carrier's terms of service, and the terms of service of any destination websites or APIs. **Never expose an unauthenticated proxy to the public internet.**
+
+---
+
+## Architecture
+
+```mermaid
+flowchart TD
+    Client["Client (HTTP / HTTPS / SOCKS)"] --> HAProxy["HAProxy (TCP round-robin)\nDefault: 127.0.0.1:41234"]
+    HAProxy --> P1["3proxy :8081\n-e 192.168.11.100"]
+    HAProxy --> P2["3proxy :8082\n-e 192.168.12.100"]
+    HAProxy --> P3["3proxy :8083\n-e 192.168.13.100"]
+
+    P1 --> M1["Huawei Modem 1 (eth1)\nTable: modem1 -> LTE"]
+    P2 --> M2["Huawei Modem 2 (eth2)\nTable: modem2 -> LTE"]
+    P3 --> M3["Huawei Modem 3 (eth3)\nTable: modem3 -> LTE"]
+
+    Daemon["Go Daemon (mobile-proxy-daemon)\nControl API: 127.0.0.1:5000"]
+    Daemon -. "Admin Socket\n(show stat, maint/ready, add/remove)" .-> HAProxy
+    Daemon -. "Atomic 3proxy.cfg +\nsystemctl restart" .-> P1
+    Daemon -. "Huawei HiLink XML API +\nip route/rule + dhclient" .-> M1
 ```
 
-### The Three Layers
+### How Rotation Works
 
-**1. HAProxy (The Router)**
-- Listens on port `41234` — the single endpoint all clients use.
-- TCP mode (protocol-agnostic, passes HTTP/HTTPS/SOCKS traffic without inspection).
-- Round-robin load balances across 3proxy instances.
-- Active health-checks: if a 3proxy port goes down, HAProxy silently skips it.
-- During rotation: the daemon puts the rotating modem into **maintenance mode** via HAProxy's Unix socket so zero requests hit a modem that's mid-reboot.
+1. **Traffic-aware FIFO scheduler** polls HAProxy's Unix admin socket every 3 seconds. Only modems that actually served new sessions are enqueued.
+2. **One rotation at a time** — When a slot is free, the daemon puts the target modem into HAProxy `maint` mode (only if at least one other modem is `ONLINE`).
+3. **Huawei HiLink reboot** — Fetches a session cookie and CSRF token from `/api/webserver/SesTokInfo`, then posts `<Control>1</Control>` to `/api/device/control`.
+4. **Boot & LTE wait** — Waits 15s for hardware power-down, polls for the modem web UI (running `dhclient -1` on USB interfaces missing an IP), then polls `/api/monitoring/status` until `ConnectionStatus == 901` (LTE connected).
+5. **Network & 3proxy recovery** — Rebuilds the modem's Linux policy route (`ip route replace ... table <name>` and idempotent `ip rule add`) and updates `/etc/3proxy/3proxy.cfg` only if the local IP changed.
+6. **Safe failure handling** — If rotation fails, the modem is marked `OFFLINE` (with `last_error` recorded) and **kept in HAProxy maintenance mode** until recovery succeeds.
 
-**2. 3proxy (The Tunnels)**
-- Lightweight open-source proxy server.
-- Each modem gets its own port (`8081`, `8082`, `8083`) and is bound to that modem's local IP.
-- Binding to the specific local IP (`-e<modem_local_ip>`) forces traffic out through that modem's routing table — prevents IP leaks.
-- Config at `/etc/3proxy/3proxy.cfg` is regenerated by the daemon after each rotation (only if local IPs change, which is rare).
+---
 
-**3. Go Daemon (The Brain)**
-- Runs as a systemd service (`proxy-rotator.service`).
-- Manages all orchestration: modem state, routing tables, HAProxy maintenance mode, 3proxy config, rotation timing.
-- Exposes a REST API on port `5000`.
-- Polls HAProxy's stats socket every 3 seconds to detect which modems served requests.
+## Hardware & Software Compatibility
 
-### Linux Routing Tables
+### Tested Hardware
+| Component | Status | Notes |
+|---|---|---|
+| Raspberry Pi 4 (4GB, Raspberry Pi OS 64-bit) | **Tested** | Primary target hardware |
+| Huawei E3372h (HiLink mode) | **Tested** | Appears as USB ethernet (`eth1`/`eth2`/`eth3`), not serial |
+| Powered USB 3.0 Hub | **Required** | Pi 4 USB ports supply 1.2A total; each LTE modem can spike to ~0.9A |
 
-Each modem needs its own routing table to prevent IP leaks. Without this, outbound traffic might go out through the Pi's home interface instead of the modem.
+### Expected to Work / Experimental (Not Yet Hardware-Verified)
+- Other Huawei HiLink USB modems exposing `/api/webserver/SesTokInfo`, `/api/device/control`, and `/api/monitoring/status` (e.g., E3131, E3531, E8372).
+- Other ARM64/ARMv7/x86_64 Linux hosts running systemd, HAProxy 2.4+, 3proxy, `iproute2`, and `dhclient`.
+- USB interface names matching `eth1+`, `usb0+`, or `enx<mac>`.
+
+> **Multi-modem prerequisite:** Every Huawei HiLink modem ships with the same default subnet (`192.168.8.1`). Before plugging multiple modems into the same Pi, assign each modem a unique subnet (e.g., `192.168.11.1`, `192.168.12.1`, `192.168.13.1`) using the companion [MobileProxy](https://github.com/tohfaakib/MobileProxy) utility.
+
+---
+
+## Installation & Configuration
+
+### 1. Install System Dependencies (on the Pi)
 
 ```bash
-# Routing table entries created by the daemon for each modem:
-ip route add default via 192.168.69.1 dev eth1 table modem1
-ip rule add from 192.168.69.100 table modem1
+sudo apt update
+sudo apt install -y haproxy 3proxy isc-dhcp-client iproute2
 ```
 
-The daemon rebuilds these after each rotation (`recoverNetwork()` in `modem/network.go`).
+### 2. Prevent NetworkManager from Managing USB Modem Interfaces
 
----
-
-## How a Request Flows
-
-1. Client connects to `<pi_ip>:41234`.
-2. HAProxy picks the next available backend (e.g., `modem2` on `127.0.0.1:8082`).
-3. 3proxy on port `8082` receives the connection and opens an outbound connection via `192.168.79.100` (modem2's local IP on the Pi).
-4. Linux routing table `modem2` forces that outbound connection through `eth2`.
-5. Traffic exits Banglalink's LTE network with modem2's current public IP.
-6. HAProxy records the session in its stats counter for `modem2`.
-
----
-
-## How Rotation Works
-
-Rotation is triggered either by the scheduler (automatic) or the API (manual). Full sequence:
-
-```
-Rotate(modem) called
-    │
-    ├─ Check if already rotating → abort if yes
-    ├─ Check if other backends online → if yes, set HAProxy maintenance
-    │
-    ├─ fetchTokens()
-    │     GET http://192.168.69.1/api/webserver/SesTokInfo
-    │     Returns: SessionID + __RequestVerificationToken
-    │
-    ├─ sendRebootCommand()
-    │     POST http://192.168.69.1/api/device/control
-    │     Body: <request><Control>1</Control></request>
-    │     Auth: Cookie + Token headers
-    │
-    ├─ waitForBoot()  [~25-35s total]
-    │     Sleep 15s (modem physically powers down)
-    │     Loop until modem web server returns HTTP 200:
-    │       - Bring up eth interfaces
-    │       - Run dhclient -1 on any interface without an IP
-    │       - GET http://192.168.69.1/ → wait for 200
-    │       - Poll every 3s, timeout 60s
-    │
-    ├─ waitForLTE()  [~3-9s]
-    │     Loop until LTE is connected:
-    │       - GET http://192.168.69.1/api/monitoring/status
-    │       - Auth: fresh SessionID + Token
-    │       - Wait for ConnectionStatus == 901 (connected)
-    │       - Poll every 3s, timeout 60s
-    │
-    ├─ recoverNetwork()
-    │     Discover modem's new local IP via: ip -4 -o addr show | grep 192.168.69.
-    │     Store localIP in Modem struct
-    │     Rebuild routing table:
-    │       ip route add default via 192.168.69.1 dev eth1 table modem1
-    │       ip rule add from <localIP> table modem1
-    │
-    ├─ Regenerate3Proxy()
-    │     Generate new /etc/3proxy/3proxy.cfg from all modems' current localIPs
-    │     Skip restart if file content is unchanged (Pi's DHCP is stable)
-    │     If changed: systemctl restart 3proxy
-    │
-    ├─ Remove HAProxy maintenance mode (SetMaintenance false)
-    │
-    └─ Set status = ONLINE, record lastRotatedAt
+```bash
+sudo tee /etc/NetworkManager/conf.d/99-unmanaged-modems.conf >/dev/null <<'EOF'
+[keyfile]
+unmanaged-devices=interface-name:eth1;interface-name:eth2;interface-name:eth3;interface-name:eth4;interface-name:eth5
+EOF
+sudo systemctl restart NetworkManager
 ```
 
-**Total rotation time: ~43 seconds**
-- 15s power-down (fixed, hardware requirement)
-- ~15-20s for web server to come up
-- ~3-6s for LTE to connect
-- ~2-3s for routing recovery
-- 3proxy restart: skipped in most cases (IPs are stable)
+### 3. Add Routing Tables in `/etc/iproute2/rt_tables`
 
-### HAProxy Maintenance Mode
-
-When a modem rotates, it's put into HAProxy maintenance mode:
-```
-set server proxy_nodes/modem1 state maint
-```
-This tells HAProxy to stop routing any traffic to that backend immediately — no health check delay. After rotation completes:
-```
-set server proxy_nodes/modem1 state ready
-```
-
-**Important safety rule**: Maintenance is only set if at least one *other* modem is ONLINE. During startup all modems rotate simultaneously. If all were put in maintenance there would be zero backends and every request would fail. The daemon checks for other online backends first.
-
----
-
-## Scheduler Logic
-
-The scheduler (`scheduler/scheduler.go`) drives automatic rotation. It runs every 3 seconds.
-
-**Philosophy**: Only rotate a modem that actually served requests. Don't rotate idle modems.
-
-**Algorithm**:
-1. Call `haproxy.GetStats()` — reads HAProxy's Unix socket (`show stat` CSV).
-2. Compare each modem's `stot` (total sessions) to the last known value.
-3. If `stot` increased → modem served new requests → add to FIFO rotation queue.
-4. If any modem is currently `StatusRotating` → skip this tick entirely (one rotation at a time). Do NOT update `lastStatsTot` — this preserves the pending-request signal so it's not lost.
-5. Pop the front of the FIFO queue and trigger `m.Rotate(pool)` in a goroutine.
-6. **Idle drain**: if a queued modem hasn't seen traffic in >5 minutes, drop it from the queue.
-
-**Why FIFO**: Without a fair queue, the first modem in the pool would always rotate because it's always checked first. FIFO ensures modem1, modem2, and modem3 all rotate in turn.
-
-**Why one at a time**: Each rotation takes ~43s and involves HAProxy maintenance mode. If two modems rotate simultaneously and one is already in maintenance, the other being set to maintenance leaves zero backends.
-
----
-
-## Project File Structure
-
-```
-proxy-rotator/
-├── main.go                          # Entry point: loads config, builds pool, starts scheduler + API
-├── config.json                      # Modem hardware map + tuning parameters
-├── .env                             # Secrets: API_PORT, API_SECRET_KEY
-├── go.mod                           # Go module (only dep: godotenv)
-│
-├── config/
-│   └── config.go                    # Config struct, Load(), Save(), IdleTimeout(), RotationInterval()
-│
-├── modem/
-│   ├── modem.go                     # Modem struct, Snapshot, status constants, getters/setters
-│   ├── pool.go                      # Pool (slice of Modems), Add/Remove/Get/All, proxy3Mu serialiser
-│   ├── rotate.go                    # Rotate(), Recover(), waitForBoot(), waitForLTE()
-│   ├── network.go                   # recoverNetwork(), discoverInterface(), gatewaySubnet(), runBash()
-│   ├── huawei.go                    # fetchTokens(), sendRebootCommand(), checkLTEConnected()
-│   └── proxy3.go                    # Regenerate3ProxyConfig() — writes /etc/3proxy/3proxy.cfg
-│
-├── haproxy/
-│   └── haproxy.go                   # sendCommand(), GetStats(), SetMaintenance(), AddServer(),
-│                                    # RemoveServer(), UpdateConfig() — haproxy.cfg template
-│
-├── scheduler/
-│   └── scheduler.go                 # FIFO traffic-aware scheduler, polls every 3s
-│
-├── api/
-│   ├── server.go                    # HTTP route wiring, authOK() bearer token check
-│   └── handlers.go                  # All request handlers + saveConfig()
-│
-└── system-configs/
-    ├── haproxy.cfg                  # Initial HAProxy config (copied to /etc/haproxy/ on setup)
-    ├── 3proxy.cfg                   # Initial 3proxy config (copied to /etc/3proxy/ on setup)
-    └── proxy-rotator.service        # systemd unit file
-```
-
-### What each file does
-
-| File | Responsibility |
-|------|---------------|
-| `main.go` | Orchestrates startup: loads `.env`, reads `config.json`, builds modem pool, runs pre-flight interface wake, triggers staggered startup rotations, starts scheduler goroutine, starts HTTP server |
-| `config/config.go` | JSON marshal/unmarshal for `config.json`. `IdleTimeout()` defaults to 5 min if not set. `RotationInterval()` defaults to 30 min if not set |
-| `modem/modem.go` | Core data structure. All fields except `ID/GatewayIP/TableName/LocalPort` are mutex-protected. `Snapshot` is a lock-safe copy for JSON serialisation |
-| `modem/pool.go` | Thread-safe slice of modems. `proxy3Mu` ensures concurrent rotations don't write `/etc/3proxy/3proxy.cfg` simultaneously |
-| `modem/rotate.go` | The main rotation state machine. Manages modem status transitions (ONLINE → ROTATING → ONLINE/OFFLINE). Calls Huawei API, then boot/LTE wait, then network recovery |
-| `modem/network.go` | Linux network operations: `dhclient`, `ip addr`, `ip route`, `ip rule`. `discoverInterface()` retries 5× with 2s sleep to handle DHCP latency |
-| `modem/huawei.go` | Huawei HiLink XML API: session token fetch, reboot command, LTE status poll. All authenticated with Cookie + `__RequestVerificationToken` headers |
-| `modem/proxy3.go` | Generates `3proxy.cfg` from current pool state. Skips `systemctl restart 3proxy` if config bytes are identical (Pi's DHCP renews same lease, so config rarely changes) |
-| `haproxy/haproxy.go` | Talks to HAProxy via Unix socket at `/run/haproxy/admin.sock`. `GetStats()` parses CSV `show stat` output. Runtime add/remove servers without reload |
-| `scheduler/scheduler.go` | The escalator: only rotates modems that earned it by serving requests. FIFO fairness. 5-minute idle drain |
-| `api/server.go` | Registers all HTTP routes, defines `authOK()` (checks `Authorization: Bearer <key>`) |
-| `api/handlers.go` | Handler implementations. `saveConfig()` persists pool state to `config.json` and regenerates `haproxy.cfg` |
-
----
-
-## Configuration
-
-### `config.json`
-
-```json
-{
-  "rotation_interval_minutes": 30,
-  "idle_timeout_minutes": 5,
-  "modems": [
-    {
-      "id": "modem1",
-      "gateway_ip": "192.168.69.1",
-      "table_name": "modem1",
-      "local_port": 8081
-    },
-    {
-      "id": "modem2",
-      "gateway_ip": "192.168.79.1",
-      "table_name": "modem2",
-      "local_port": 8082
-    },
-    {
-      "id": "modem3",
-      "gateway_ip": "192.168.59.1",
-      "table_name": "modem3",
-      "local_port": 8083
-    }
-  ]
-}
-```
-
-| Field | Type | Description |
-|-------|------|-------------|
-| `rotation_interval_minutes` | int | Reserved for future time-based rotation. Currently unused by the scheduler (traffic-driven). Default: 30 |
-| `idle_timeout_minutes` | int | How long a modem can sit in the rotation queue without new traffic before being dropped. Default: 5 |
-| `modems[].id` | string | Unique identifier used everywhere (API paths, HAProxy server name, log prefix) |
-| `modems[].gateway_ip` | string | The Huawei modem's internal web UI IP. Typically `192.168.x.1` |
-| `modems[].table_name` | string | Linux routing table name. Must match `/etc/iproute2/rt_tables`. Usually same as `id` |
-| `modems[].local_port` | int | The 3proxy port for this modem. Must match HAProxy backend and 3proxy.cfg |
-
-**This file is auto-saved** when modems are added or removed via the API.
-
----
-
-## Environment Variables
-
-Stored in `.env` at the project working directory. Loaded at startup via `godotenv`.
-
-| Variable | Default | Description |
-|----------|---------|-------------|
-| `API_PORT` | `5000` | Port the Go daemon's HTTP API listens on |
-| `API_SECRET_KEY` | _(empty)_ | If set, all write endpoints require `Authorization: Bearer <key>`. If empty, no auth |
-
-Example `.env`:
-```
-API_PORT=5000
-API_SECRET_KEY=my_super_secret_key_0321
-```
-
----
-
-## API Reference
-
-Base URL: `http://<pi_ip>:5000`
-
-Auth header for protected endpoints: `Authorization: Bearer <API_SECRET_KEY>`
-
----
-
-### `GET /api/modems`
-Also available as `GET /api/status` (legacy alias).
-
-Returns real-time state of all modems in the pool.
-
-**Auth required**: No
-
-**Response**: `200 OK`, `application/json`
-```json
-[
-  {
-    "id": "modem1",
-    "gateway_ip": "192.168.69.1",
-    "table_name": "modem1",
-    "local_port": 8081,
-    "status": "ONLINE",
-    "local_ip": "192.168.69.100",
-    "auto_rotate": true,
-    "last_rotated_at": "2025-04-24T15:58:07Z"
-  },
-  {
-    "id": "modem2",
-    "gateway_ip": "192.168.79.1",
-    "table_name": "modem2",
-    "local_port": 8082,
-    "status": "ROTATING",
-    "local_ip": "192.168.79.100",
-    "auto_rotate": true,
-    "last_rotated_at": "2025-04-24T15:56:20Z"
-  }
-]
-```
-
-| Field | Values | Description |
-|-------|--------|-------------|
-| `status` | `ONLINE`, `OFFLINE`, `ROTATING` | Current modem state |
-| `local_ip` | e.g. `192.168.69.100` | Pi's IP on the modem's subnet (discovered via DHCP after boot) |
-| `auto_rotate` | `true`/`false` | Whether the scheduler will auto-rotate this modem |
-| `last_rotated_at` | RFC3339 timestamp | When the last rotation completed successfully |
-
----
-
-### `POST /api/modems`
-
-Dynamically adds a new modem to the pool at runtime. No daemon restart needed.
-
-**Auth required**: Yes
-
-**Request body** (`application/json`):
-```json
-{
-  "id": "modem4",
-  "gateway_ip": "192.168.49.1",
-  "table_name": "modem4",
-  "local_port": 8084
-}
-```
-
-All four fields are required. `id` must be unique.
-
-**What happens internally**:
-1. Creates `Modem` struct and adds to pool.
-2. Calls `haproxy.AddServer()` — registers the new backend in HAProxy at runtime (zero downtime, no reload).
-3. Saves updated `config.json`.
-4. Regenerates `haproxy.cfg` so the modem survives HAProxy restarts.
-5. Triggers `m.Recover()` in a goroutine — sets up routing tables and adds modem to 3proxy config.
-
-**Response**: `201 Created` with the new modem's Snapshot JSON.
-
-**Error responses**:
-- `400 Bad Request` — missing required fields
-- `409 Conflict` — `id` already exists
-- `401 Unauthorized` — bad/missing auth
-
----
-
-### `DELETE /api/modems/{id}`
-
-Removes a modem from the pool at runtime.
-
-**Auth required**: Yes
-
-**What happens internally**:
-1. Drains the backend in HAProxy (`set server ... state drain`), then disables it.
-2. Removes from pool.
-3. Saves updated `config.json`.
-4. Regenerates `3proxy.cfg` without this modem (restarts 3proxy if config changed).
-
-**Response**: `204 No Content`
-
-**Error responses**:
-- `404 Not Found` — modem ID doesn't exist
-- `401 Unauthorized`
-
----
-
-### `POST /api/modems/{id}/rotate`
-Also available as `GET /api/rotate?id=<id>` (legacy alias).
-
-Manually triggers an IP rotation for one modem. Full reboot cycle.
-
-**Auth required**: Yes
-
-**What happens**: Runs `m.Rotate(pool)` in a background goroutine. Returns immediately.
-
-**Response**: `202 Accepted`, body: `rotation triggered`
-
-**Use case**: When a scraper hits a CAPTCHA or ban and needs a new IP immediately rather than waiting for the scheduler.
-
----
-
-### `POST /api/modems/{id}/recover`
-Also available as `GET /api/recover?id=<id>` (legacy alias).
-
-Triggers network recovery **without** rebooting the modem hardware.
-
-**Auth required**: Yes
-
-**What happens**: Skips the Huawei reboot command. Runs:
-1. `recoverNetwork()` — rediscovers local IP, rebuilds routing tables.
-2. `Regenerate3Proxy()` — updates 3proxy config if needed.
-3. Sets status to `ONLINE`.
-
-**Response**: `202 Accepted`, body: `recovery triggered`
-
-**Use cases**:
-- Modem was physically unplugged and re-plugged (hot-plug event).
-- Modem is in a "zombie" state where it has an IP but routing is broken.
-- Pi rebooted and routing tables were lost (they don't survive reboots without this).
-- After manually bringing up a new interface.
-
----
-
-### `POST /api/modems/{id}/rotation/enable`
-
-Enables automatic rotation for one modem (sets `auto_rotate = true`).
-
-**Auth required**: Yes
-
-**Response**: `200 OK`, body: `auto-rotation enabled for modem1`
-
----
-
-### `POST /api/modems/{id}/rotation/disable`
-
-Disables automatic rotation for one modem (sets `auto_rotate = false`). The modem still serves traffic; it just won't be added to the rotation queue by the scheduler. Manual rotation via the API still works.
-
-**Auth required**: Yes
-
-**Response**: `200 OK`, body: `auto-rotation disabled for modem1`
-
----
-
-### `POST /api/rotation/enable`
-
-Enables automatic rotation for **all** modems in the pool.
-
-**Auth required**: Yes
-
-**Response**: `200 OK`, body: `auto-rotation enabled for all modems`
-
----
-
-### `POST /api/rotation/disable`
-
-Disables automatic rotation for **all** modems. Useful for maintenance windows or when you need IP stability for a period.
-
-**Auth required**: Yes
-
-**Response**: `200 OK`, body: `auto-rotation disabled for all modems`
-
----
-
-## System Files on the Pi
-
-| Path | Managed by | Description |
-|------|-----------|-------------|
-| `/etc/3proxy/3proxy.cfg` | Go daemon | Auto-regenerated after rotation if IPs change |
-| `/etc/haproxy/haproxy.cfg` | Go daemon | Regenerated on modem add/remove |
-| `/run/haproxy/admin.sock` | HAProxy | Unix socket for runtime control |
-| `/etc/systemd/system/proxy-rotator.service` | Manual | systemd unit |
-| `/etc/iproute2/rt_tables` | Manual | Must have entries for each modem's table name |
-| `/home/tohfaakib/proxy-rotator/proxy-rotator` | Deployed binary | The compiled Go daemon |
-| `/home/tohfaakib/proxy-rotator/config.json` | Daemon + API | Runtime state |
-| `/home/tohfaakib/proxy-rotator/.env` | Manual | Secrets |
-
-### `/etc/3proxy/3proxy.cfg` format
-
-```
-nserver 8.8.8.8
-nserver 1.1.1.1
-timeouts 1 5 30 60 180 1800 15 60
-flush
-
-auth none
-allow *
-
-proxy -n -p8081 -i127.0.0.1 -e192.168.69.100
-proxy -n -p8082 -i127.0.0.1 -e192.168.79.100
-proxy -n -p8083 -i127.0.0.1 -e192.168.59.100
-```
-
-- `-p<port>` — listen port for this modem's proxy
-- `-i127.0.0.1` — bind listener to localhost (HAProxy connects here)
-- `-e<local_ip>` — bind outbound connections to this modem's local IP, forcing traffic through its routing table
-
-### `/etc/iproute2/rt_tables`
-
-Must have a numbered entry for each modem's table name:
-
-```
-#
-# reserved values
-#
-255     local
-254     main
-253     default
-0       unspec
-#
-# local
-#
+```text
 100     modem1
 101     modem2
 102     modem3
 ```
 
-### HAProxy config (`/etc/haproxy/haproxy.cfg`)
-
-```
-frontend proxy_pool
-    bind *:41234
-    mode tcp
-    default_backend proxy_nodes
-
-backend proxy_nodes
-    mode tcp
-    balance roundrobin
-    server modem1 127.0.0.1:8081 check
-    server modem2 127.0.0.1:8082 check
-    server modem3 127.0.0.1:8083 check
-```
-
-TCP mode is critical — HAProxy must not interpret or re-encode HTTP traffic.
-
----
-
-## Deploying to the Pi
-
-The Go daemon runs on the Pi (ARM64). Code is developed on a Mac (amd64). Cross-compile and SCP:
+### 4. Build (or Cross-Compile) the Daemon
 
 ```bash
-# Cross-compile for ARM64 Linux (Raspberry Pi 4)
-cd /Users/tohfaakib/GolandProjects/proxy-rotator
-GOOS=linux GOARCH=arm64 go build -o proxy-rotator .
-
-# Copy binary to Pi
-scp proxy-rotator tohfaakib@<pi_ip>:/home/tohfaakib/proxy-rotator/proxy-rotator
-
-# Restart the service on Pi
-ssh tohfaakib@<pi_ip> "sudo systemctl restart proxy-rotator"
-
-# Watch logs
-ssh tohfaakib@<pi_ip> "sudo journalctl -u proxy-rotator -f"
+# Build for Raspberry Pi 4 (ARM64) from any machine with Go 1.22+
+CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -trimpath -o proxy-rotator .
 ```
 
----
+### 5. Configure `config.json` and `.env`
 
-## First-Time Pi Setup
-
-### 1. Install dependencies
+Copy the provided templates to `/opt/mobile-proxy-daemon/`:
 
 ```bash
-sudo apt update
-sudo apt install -y haproxy 3proxy dhclient iproute2
+sudo mkdir -p /opt/mobile-proxy-daemon
+sudo cp proxy-rotator /opt/mobile-proxy-daemon/
+sudo cp config.example.json /opt/mobile-proxy-daemon/config.json
+sudo cp .env.example /opt/mobile-proxy-daemon/.env
+sudo chmod 600 /opt/mobile-proxy-daemon/config.json /opt/mobile-proxy-daemon/.env
 ```
 
-### 2. Prevent NetworkManager from managing modem interfaces
-
-NetworkManager can interfere with the manual DHCP management the daemon does. Tell it to ignore the modem ethernet interfaces:
+Edit `config.json` (modem subnets, ports, and `proxy_users`) and `.env` (`API_SECRET_KEY`), then validate before starting:
 
 ```bash
-sudo bash -c 'cat > /etc/NetworkManager/conf.d/99-unmanaged-modems.conf << EOF
-[keyfile]
-unmanaged-devices=interface-name:eth1;interface-name:eth2;interface-name:eth3;interface-name:eth4;interface-name:eth5
-EOF'
-sudo systemctl restart NetworkManager
+/opt/mobile-proxy-daemon/proxy-rotator -config /opt/mobile-proxy-daemon/config.json -validate-config
 ```
 
-### 3. Configure routing tables
-
-Add entries to `/etc/iproute2/rt_tables` for each modem (see format above).
-
-### 4. Copy system configs
+### 6. Install System Configs & Start Services
 
 ```bash
-# Copy from this repo's system-configs/
 sudo cp system-configs/haproxy.cfg /etc/haproxy/haproxy.cfg
 sudo cp system-configs/3proxy.cfg /etc/3proxy/3proxy.cfg
-sudo cp system-configs/proxy-rotator.service /etc/systemd/system/
+sudo cp system-configs/proxy-rotator.service /etc/systemd/system/proxy-rotator.service
 
 sudo systemctl daemon-reload
-sudo systemctl enable haproxy 3proxy proxy-rotator
-sudo systemctl start haproxy 3proxy
-```
-
-### 5. Deploy the binary
-
-```bash
-mkdir -p /home/tohfaakib/proxy-rotator
-# Copy binary, config.json, and .env (see Deploying section)
-```
-
-### 6. Start the daemon
-
-```bash
-sudo systemctl start proxy-rotator
-sudo journalctl -u proxy-rotator -f
-```
-
-The daemon waits 30 seconds on startup (`ExecStartPre=/bin/sleep 30`) for the USB bus to enumerate all modems before running.
-
-### 7. Verify
-
-```bash
-# Check all modems are ONLINE
-curl http://localhost:5000/api/modems
-
-# Test a request through the proxy
-curl -x http://<pi_ip>:41234 https://httpbin.org/ip
+sudo systemctl enable --now haproxy 3proxy proxy-rotator
 ```
 
 ---
 
-## Adding a New Modem
+## Security Defaults
 
-### Option A: API (hot-add, no restart)
-
-```bash
-curl -X POST http://<pi_ip>:5000/api/modems \
-  -H "Authorization: Bearer my_super_secret_key_0321" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "id": "modem4",
-    "gateway_ip": "192.168.49.1",
-    "table_name": "modem4",
-    "local_port": 8084
-  }'
-```
-
-The API call:
-1. Adds modem to the live pool.
-2. Registers the new backend in HAProxy at runtime (no reload needed).
-3. Saves `config.json` so it survives restarts.
-4. Triggers `Recover()` to set up routing tables and update 3proxy.
-
-**Prerequisites before calling the API**:
-
-a. Add routing table entry on the Pi:
-```bash
-echo "103     modem4" | sudo tee -a /etc/iproute2/rt_tables
-```
-
-b. Plug in the new modem and verify it gets an interface:
-```bash
-ip -o link show | grep eth
-```
-
-c. Verify the modem's gateway IP is reachable:
-```bash
-curl http://192.168.49.1/api/webserver/SesTokInfo
-```
-
-### Option B: Edit `config.json` + restart
-
-Edit `config.json` to add the new modem entry, then:
-```bash
-sudo systemctl restart proxy-rotator
-```
-
-This works but requires a service restart (brief downtime during startup rotations).
+| Surface | Default | Notes |
+|---|---|---|
+| Control API bind | `127.0.0.1:5000` | Override via `API_BIND_ADDR` / `API_PORT` in `.env` |
+| Control API auth | **Fail closed (`503`)** if `API_SECRET_KEY` is unset | Uses constant-time `Authorization: Bearer <token>` comparison. Set `ALLOW_UNAUTHENTICATED_API=true` only for local dev. |
+| HAProxy proxy bind | `127.0.0.1:41234` | Configure `haproxy_bind_addr` in `config.json`. Only expose on LAN/VPN after enabling `proxy_users`. |
+| 3proxy authentication | Configurable via `proxy_users` | When `proxy_users` is set, writes `auth strong` and sets `0600` file permissions. |
 
 ---
 
-## Removing a Modem
+## API Reference
 
-### Option A: API (hot-remove, no restart)
+Base URL: `http://127.0.0.1:5000`
+
+| Method & Path | Auth | Description |
+|---|---|---|
+| `GET /healthz` | No | Liveness & online modem summary (`200 OK`) |
+| `GET /api/modems` (alias: `GET /api/status`) | No | Real-time JSON snapshot of all modems (including `status`, `local_ip`, `last_error`) |
+| `POST /api/modems` | Bearer | Dynamically add a validated modem to the pool, HAProxy, and `config.json` |
+| `DELETE /api/modems/{id}` | Bearer | Drain & disable in HAProxy, remove from pool, update `config.json` & `3proxy.cfg` |
+| `POST /api/modems/{id}/rotate` (legacy: `GET /api/rotate?id=<id>`) | Bearer | Trigger immediate IP rotation (`202 Accepted`) |
+| `POST /api/modems/{id}/recover` (legacy: `GET /api/recover?id=<id>`) | Bearer | Rebuild routing & 3proxy without rebooting hardware, and clear HAProxy maintenance |
+| `POST /api/modems/{id}/rotation/enable` | Bearer | Enable automatic rotation for one modem |
+| `POST /api/modems/{id}/rotation/disable` | Bearer | Disable automatic rotation for one modem |
+| `POST /api/rotation/enable` | Bearer | Enable automatic rotation for all modems |
+| `POST /api/rotation/disable` | Bearer | Disable automatic rotation for all modems |
+
+---
+
+## Development & Testing
+
+Automated tests run without root privileges or physical modems using mocked Huawei HiLink HTTP servers, a local Unix socket server for HAProxy, and mock command runners:
 
 ```bash
-curl -X DELETE http://<pi_ip>:5000/api/modems/modem4 \
-  -H "Authorization: Bearer my_super_secret_key_0321"
-```
-
-The API call:
-1. Drains the backend in HAProxy (waits for active connections to finish).
-2. Disables the server in HAProxy.
-3. Removes from pool and saves `config.json`.
-4. Updates 3proxy config.
-
-### Option B: Edit `config.json` + restart
-
-Remove the modem entry from `config.json`, then:
-```bash
-sudo systemctl restart proxy-rotator
+go test -v -race -cover ./...
+go vet ./...
 ```
 
 ---
 
 ## Troubleshooting
 
-### Rotation times out: "modem did not connect to LTE within 60s"
-
-**Check**: Is the modem getting a session token?
-```bash
-curl http://192.168.69.1/api/webserver/SesTokInfo
-```
-Should return XML with `SesInfo` and `TokInfo`. If it fails, the modem web server isn't up yet.
-
-**Check**: What is the actual LTE status?
-```bash
-# Get a token first
-SESSION=$(curl -s http://192.168.69.1/api/webserver/SesTokInfo | grep -oP '(?<=<SesInfo>).*(?=</SesInfo>)')
-TOKEN=$(curl -s http://192.168.69.1/api/webserver/SesTokInfo | grep -oP '(?<=<TokInfo>).*(?=</TokInfo>)')
-
-# Check LTE status (901=connected, 902=disconnected)
-curl -s http://192.168.69.1/api/monitoring/status \
-  -H "Cookie: $SESSION" \
-  -H "__RequestVerificationToken: $TOKEN"
-```
-
-### 3proxy down / no response through HAProxy
-
-```bash
-sudo systemctl status 3proxy
-sudo systemctl restart 3proxy
-```
-
-Also check if 3proxy has the right local IPs:
-```bash
-cat /etc/3proxy/3proxy.cfg
-ip -4 -o addr show | grep eth
-```
-The IPs in 3proxy.cfg must match what the Pi actually has on each eth interface.
-
-### Routing table broken (traffic going out wrong interface)
-
-Trigger a recover for the affected modem:
-```bash
-curl -X POST http://localhost:5000/api/modems/modem1/recover \
-  -H "Authorization: Bearer my_super_secret_key_0321"
-```
-
-Check routing tables manually:
-```bash
-ip route show table modem1
-ip rule show
-```
-
-### HAProxy not forwarding (502 errors)
-
-Check HAProxy backend status:
-```bash
-echo "show stat" | sudo socat - UNIX-CONNECT:/run/haproxy/admin.sock | cut -d',' -f1,2,18
-```
-
-Should show all `proxy_nodes` servers as `UP`. If a server shows `MAINT`, the daemon may have crashed mid-rotation:
-```bash
-echo "set server proxy_nodes/modem1 state ready" | sudo socat - UNIX-CONNECT:/run/haproxy/admin.sock
-```
-
-### dhclient processes accumulating
-
-The daemon uses `dhclient -1` (exit after one lease). If old processes accumulated:
-```bash
-sudo pkill dhclient
-```
-
-Then trigger recover on each modem to re-establish IPs:
-```bash
-curl -X POST http://localhost:5000/api/modems/modem1/recover -H "Authorization: Bearer ..."
-```
-
-### Check daemon logs
-
-```bash
-sudo journalctl -u proxy-rotator -f --since "10 minutes ago"
-```
-
-Key log lines to look for:
-- `[modem1] Rotation complete.` — success
-- `[modem1] LTE connect wait failed` — Huawei API issue
-- `[modem1] Boot wait failed` — modem didn't come up within 60s
-- `[scheduler] Rotating modem2 for fresh IP (queue len after: 1)` — scheduler fired
+- **Modem stuck `OFFLINE` after rotation:** Inspect `last_error` in `GET /api/modems` and check `journalctl -u proxy-rotator -n 50`. Once the USB/LTE issue is resolved, call `POST /api/modems/<id>/recover` to rebuild routing and return it to HAProxy.
+- **`503 Service Unavailable` on mutating API calls:** Set `API_SECRET_KEY` in `.env` and restart `proxy-rotator`.
+- **Modem not reachable at gateway IP:** Verify the interface has a DHCP lease (`ip -4 -o addr show`) and that each modem was configured on a unique subnet.
+- **USB bus instability / random disconnects:** Use a powered USB hub rated for at least 1A per attached LTE modem.
 
 ---
 
-## Planned Features
+## Known Limitations & Roadmap
 
-### Proxy Authentication
+### Known Limitations
+- Targets Huawei HiLink USB modems (XML HTTP API); serial AT-command / QMI / MBIM modems are not yet supported.
+- Requires Linux with `iproute2`, `dhclient`, HAProxy, 3proxy, and `systemd`.
+- `rotation_interval_minutes` in `config.json` is currently reserved for future time-based rotation; the scheduler is traffic-driven.
 
-Currently 3proxy is open (`auth none / allow *`). The plan is to add per-user credentials once the client-facing website is built.
-
-The 3proxy config template in `modem/proxy3.go` already has a placeholder:
-```
-# AUTH: replace the two lines below with per-user credentials once the website is integrated.
-# Example:
-#   auth strong
-#   users alice:CL:s3cr3t bob:CL:p4ss
-#   allow alice
-#   allow bob
-auth none
-allow *
-```
-
-Auth blocks go above the `proxy -n -p...` lines. The website would POST credentials to an API endpoint that writes them to this section and restarts 3proxy.
+### Roadmap
+- Optional time-based max-IP-age rotation using `rotation_interval_minutes`.
+- Periodic background health probe for `OFFLINE` modems with exponential backoff auto-recovery.
+- Prometheus `/metrics` endpoint for rotation latency, failure counts, and per-modem session totals.
+- Pluggable modem driver interface to support QMI/MBIM/AT-command modems.
 
 ---
 
-## Key Design Decisions
+## Related Projects
 
-| Decision | Why |
-|----------|-----|
-| Huawei HiLink XML API for reboot | No SSH on modems. HiLink exposes a documented XML REST API at the gateway IP |
-| SIGHUP → `systemctl restart 3proxy` | 3proxy has no SIGHUP reload handler. SIGHUP kills it without restart |
-| Skip 3proxy restart when config unchanged | Pi's DHCP renews the same lease across reboots. Restart is disruptive (interrupts all proxied connections briefly) |
-| HAProxy Unix socket (not config reload) | Runtime state changes (maintenance, add/remove) are instant via socket. Config reload takes ~100ms and closes active connections |
-| HAProxy maintenance before rotation | Health checks have a 2-3s polling interval. Without maintenance mode, HAProxy would still route requests to a rebooting modem for up to 3s, causing connection failures |
-| `dhclient -1` flag | Without `-1`, dhclient daemonizes and stays resident. Running it every 3s during the boot polling loop would accumulate dozens of zombie processes |
-| 15s sleep before polling | Huawei modems take 12-15s to physically power down. Polling before then gets false positives (web server still up from previous session) |
-| `proxy3Mu` serialiser on Pool | Multiple modems can rotate concurrently during staggered startup. Each calls `Regenerate3Proxy()`. Without the mutex, concurrent writes corrupt the config file |
-| TCP mode on HAProxy | HTTP mode would re-encode headers and break HTTPS tunnels (CONNECT method). TCP mode passes bytes through unchanged |
-| Table-per-modem Linux routing | Without per-modem routing tables, the kernel routes outbound traffic through the default route (Pi's home interface), leaking the Pi's real IP |
-| FIFO rotation queue | Simple round-robin check would always pick modem1 first. FIFO ensures fair turn-taking across all modems |
-| One rotation at a time | Prevents two modems going into maintenance simultaneously, which would leave zero HAProxy backends |
-| 30s `ExecStartPre` sleep | USB bus takes 20-30s to enumerate all modems after Pi boot. Starting the daemon before that means `eth1`/`eth2`/`eth3` don't exist yet |
+- **[MobileProxy](https://github.com/tohfaakib/MobileProxy)** (Python) — Companion CLI utility for assigning unique LAN DHCP subnets (`192.168.<x>.1`) to Huawei HiLink USB modems before connecting them to `mobile-proxy-daemon`.
+- **[Technical Article](https://tohfaakib.com/self-healing-mobile-proxy-farm-with-raspberry-pi-go/)** — Deep dive into the hardware setup, CGNAT, policy-based routing, and architecture behind this project.
