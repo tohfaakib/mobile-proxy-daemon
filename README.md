@@ -64,12 +64,14 @@ flowchart TD
 
 ## Hardware & Software Compatibility
 
-### Tested Hardware
+### Hardware Validation Status
 | Component | Status | Notes |
 |---|---|---|
-| Raspberry Pi 4 (4GB, Raspberry Pi OS 64-bit) | **Tested** | Primary target hardware |
-| Huawei E3372h (HiLink mode) | **Tested** | Appears as USB ethernet (`eth1`/`eth2`/`eth3`), not serial |
+| Raspberry Pi 4 (4GB, Raspberry Pi OS 64-bit) | **Tested on original v0.1; v0.2-beta hardware re-validation pending** | Primary target hardware |
+| Huawei E3372h (HiLink mode) | **Tested on original v0.1; v0.2-beta hardware re-validation pending** | Appears as USB ethernet (`eth1`/`eth2`/`eth3`), not serial |
 | Powered USB 3.0 Hub | **Required** | Pi 4 USB ports supply 1.2A total; each LTE modem can spike to ~0.9A |
+
+> **Verification scope:** All `v0.2.0-beta.1` refactoring, security fixes, rotation failure handling, and concurrency safety have been verified via automated unit, mock, and `-race` tests in GitHub Actions CI. Physical Raspberry Pi 4 + Huawei E3372h re-validation of the updated release is still pending.
 
 ### Expected to Work / Experimental (Not Yet Hardware-Verified)
 - Other Huawei HiLink USB modems exposing `/api/webserver/SesTokInfo`, `/api/device/control`, and `/api/monitoring/status` (e.g., E3131, E3531, E8372).
